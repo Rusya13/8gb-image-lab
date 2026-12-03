@@ -1,4 +1,5 @@
 .venv/
+.venv-svg/
 outputs/
 results/
 __pycache__/

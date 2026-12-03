@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import io
 import json
+import os
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -27,7 +31,94 @@ MAX_BODY = 40 * 2**20
 SIZES = [(512, 512), (768, 768), (1024, 1024), (1344, 768), (768, 1344), (1344, 1344)]
 
 engine = Engine(log=lambda m: print(m, flush=True))
-job = {"running": False, "started": 0.0, "what": "", "last": None, "error": ""}
+job = {"running": False, "started": 0.0, "what": "", "last": None, "error": "", "svg_last": None}
+
+
+class SvgProcess:
+    """Unlimited-SVG (app/svg_service.py) in its own environment, .venv-svg (setup-svg.bat):
+    its code needs transformers 4.46, the image models need 5.x. Started when an SVG is
+    asked for, stopped before the next picture, so the two never share the card."""
+
+    def __init__(self):
+        venv = ROOT.parent / ".venv-svg"
+        self.python = venv / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        self.installed_flag = venv / "installed.txt"
+        self.proc: subprocess.Popen | None = None
+        # An Unlimited-SVG service you already run on this PC ("127.0.0.1:8796"): use it instead
+        # of starting a second copy of the model, which would not fit beside it.
+        self.external = os.environ.get("EIGHTGB_SVG_SERVICE", "").strip()
+        self.host, self.port = (self.external.rsplit(":", 1) if self.external else ("127.0.0.1", "8189"))
+
+    @property
+    def installed(self) -> bool:
+        return bool(self.external) or (self.python.exists() and self.installed_flag.exists())
+
+    @property
+    def running(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _call(self, method: str, path: str, body: bytes | None = None, ctype: str = "", timeout: float = 5):
+        conn = http.client.HTTPConnection(self.host, int(self.port), timeout=timeout)
+        try:
+            conn.request(method, path, body, {"Host": f"{self.host}:{self.port}", **({"Content-Type": ctype} if ctype else {})})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read() or b"{}")
+        finally:
+            conn.close()
+
+    def start(self) -> None:
+        if self.running:
+            return
+        if self.external:
+            try:
+                if self._call("GET", "/health")[0] == 200:
+                    return
+            except OSError:
+                pass
+            raise RuntimeError(f"the SVG service at {self.external} (EIGHTGB_SVG_SERVICE) is not answering")
+        if not self.installed:
+            raise RuntimeError("SVG is not installed. Close this window and run setup-svg.bat once "
+                               "(about 2.5 GB of packages), then run.bat again.")
+        OUT.mkdir(exist_ok=True)
+        log = open(OUT / "svg-service.log", "ab")
+        self.proc = subprocess.Popen([str(self.python), "-u", str(ROOT / "svg_service.py"), "--port", str(self.port),
+                                      "--idle-unload", "600"], stdout=log, stderr=subprocess.STDOUT,
+                                     cwd=str(ROOT.parent), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        for _ in range(120):
+            if not self.running:
+                raise RuntimeError("the SVG service stopped while starting; see outputs\\svg-service.log")
+            try:
+                if self._call("GET", "/health")[0] == 200:
+                    return
+            except OSError:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("the SVG service did not start within a minute; see outputs\\svg-service.log")
+
+    def stop(self) -> None:
+        if self.running:
+            self.proc.terminate()
+            try:
+                self.proc.wait(20)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+    def convert(self, png: bytes, temperature: float, max_tokens: int) -> dict:
+        boundary = os.urandom(12).hex()
+        body = b"".join([
+            f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="picture.png"\r\n'
+            f"Content-Type: image/png\r\n\r\n".encode() + png + b"\r\n",
+            f'--{boundary}\r\nContent-Disposition: form-data; name="temperature"\r\n\r\n{temperature}\r\n'.encode(),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="max_tokens"\r\n\r\n{max_tokens}\r\n'.encode(),
+            f"--{boundary}--\r\n".encode()])
+        status, answer = self._call("POST", "/v1/svg", body, f"multipart/form-data; boundary={boundary}", timeout=3600)
+        if status != 200:
+            raise RuntimeError(answer.get("error") or f"SVG service answered {status}")
+        return answer
+
+
+svg = SvgProcess()
 history: list[dict] = []
 job_lock = threading.Lock()
 
@@ -41,7 +132,51 @@ def _status() -> dict:
     return {**monitor.snapshot(), "progress": engine.progress, "loaded": engine.key,
             "running": job["running"], "what": job["what"],
             "elapsed": round(time.time() - job["started"], 1) if job["running"] else 0,
-            "last": job["last"], "error": job["error"], "history": history[-12:]}
+            "last": job["last"], "error": job["error"], "history": history[-12:],
+            "svg": {"installed": svg.installed, "running": svg.running, "last": job["svg_last"]}}
+
+
+def _run_svg(req: dict) -> None:
+    """Picture -> SVG: unload the image model, start the SVG process, convert, save beside it."""
+    try:
+        from PIL import Image
+
+        if req.get("file"):
+            name = Path(str(req["file"])).name
+            src = OUT / name
+            if src.suffix != ".png" or not src.is_file():
+                raise ValueError("no such picture")
+            png, stem = src.read_bytes(), src.stem
+        elif req.get("image"):
+            with Image.open(io.BytesIO(base64.b64decode(req["image"].split(",", 1)[-1]))) as im:
+                buf = io.BytesIO()
+                im.convert("RGBA" if "A" in im.getbands() else "RGB").save(buf, "PNG")
+            png, stem = buf.getvalue(), f"{time.strftime('%Y%m%d-%H%M%S')}-upload"
+            OUT.mkdir(exist_ok=True)
+            (OUT / f"{stem}.png").write_bytes(png)
+        else:
+            raise ValueError("send a picture: file (from outputs) or image")
+        temperature = float(req.get("temperature", 0))
+        max_tokens = int(req.get("max_tokens", 16000))
+        if engine.key is not None:
+            job["what"] = "unloading the image model (the SVG model needs the card)"
+            engine.unload()
+        job["what"] = "starting the SVG model"
+        svg.start()
+        job["what"] = "making the SVG (the first time this downloads 6.7 GB; then about 20 s to load)"
+        answer = svg.convert(png, temperature, max_tokens)
+        (OUT / f"{stem}.svg").write_text(answer["svg"], encoding="utf-8")
+        job["svg_last"] = {"file": f"{stem}.svg", "picture": f"{stem}.png", "seconds": answer.get("seconds"),
+                           "tokens": answer.get("tokens"), "vram_peak_gb": answer.get("vram_peak_gb"),
+                           "kb": round(len(answer["svg"]) / 1024, 1), "repaired": answer.get("repaired"),
+                           "temperature": temperature}
+        job["error"] = ""
+    except Exception as e:  # shown on the page; the server keeps running
+        traceback.print_exc()
+        job["error"] = f"SVG: {e}"
+    finally:
+        job["running"] = False
+        job["what"] = ""
 
 
 def _run(req: dict) -> None:
@@ -53,6 +188,9 @@ def _run(req: dict) -> None:
         if key not in MODELS:
             raise ValueError(f"unknown model {key}")
         load = None
+        if svg.running:   # the two models do not share an 8 GB card
+            job["what"] = "stopping the SVG model"
+            svg.stop()
         if engine.key != key:
             job["what"] = f"loading {MODELS[key].title} (the first time this converts the model: minutes)"
             load = engine.load(key)
@@ -120,8 +258,17 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/outputs/"):
             name = path.rsplit("/", 1)[-1]
             file = OUT / name
-            if "/" in name or "\\" in name or ".." in name or not file.is_file() or file.suffix != ".png":
+            if "/" in name or "\\" in name or ".." in name or not file.is_file() or file.suffix not in (".png", ".svg"):
                 self._json(404, {"error": "not found"})
+            elif file.suffix == ".svg":
+                # model output: shown through <img> (no scripts run there); opened on its own it is sandboxed
+                self.send_response(200)
+                body = file.read_bytes()
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self._send(200, file.read_bytes(), "image/png")
         else:
@@ -149,11 +296,21 @@ class Handler(BaseHTTPRequestHandler):
                 job.update(running=True, started=time.time(), what="starting", error="")
             threading.Thread(target=_run, args=(req,), daemon=True).start()
             self._json(202, {"ok": True})
+        elif self.path == "/api/svg":
+            with job_lock:
+                if job["running"]:
+                    return self._json(409, {"error": "busy: one job at a time"})
+                if not svg.installed:
+                    return self._json(400, {"error": "SVG is not installed: run setup-svg.bat once, then run.bat again"})
+                job.update(running=True, started=time.time(), what="starting", error="")
+            threading.Thread(target=_run_svg, args=(req,), daemon=True).start()
+            self._json(202, {"ok": True})
         elif self.path == "/api/unload":
             with job_lock:
                 if job["running"]:
                     return self._json(409, {"error": "busy"})
                 engine.unload()
+                svg.stop()
             self._json(200, {"ok": True})
         else:
             self._json(404, {"error": "not found"})
@@ -177,6 +334,8 @@ def main() -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        svg.stop()
 
 
 if __name__ == "__main__":

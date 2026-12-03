@@ -35,6 +35,15 @@
   .wrap { overflow-x:auto; }
   #ref { max-width:100%; max-height:140px; border-radius:6px; display:none; margin-top:8px; }
   footer { color:var(--dim); font-size:12px; padding:0 16px 18px; }
+  #svgbox { margin-top:12px; padding:10px 12px; border:1px solid var(--line); border-radius:8px; }
+  #svgbox .row { align-items:end; flex-wrap:wrap; }
+  #svgbox button { width:auto; margin-top:0; padding:8px 14px; }
+  #svgmeta { color:var(--dim); font-size:12.5px; margin-top:6px; }
+  #svgmeta a { color:var(--accent); }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; margin-left:8px; vertical-align:middle; }
+  .seg button { background:transparent; color:var(--dim); border-radius:0; padding:4px 12px !important; font-weight:500; }
+  .seg button.on { background:var(--accent); color:#06121f; }
+  #stage img.svg { background:#fff; }
 </style>
 </head>
 <body>
@@ -70,6 +79,15 @@
   <section class="panel">
     <p id="state">Ready.</p>
     <div id="stage"><span style="color:var(--dim)">Your picture appears here.</span></div>
+    <div id="svgbox">
+      <div style="font-weight:650">Make an SVG <span class="seg" id="svgview" style="display:none"><button data-v="png" class="on">Picture</button><button data-v="svg">SVG</button></span></div>
+      <div class="row">
+        <div><label for="svgkind">The picture is</label><select id="svgkind"><option value="0">a drawing, chart or logo</option><option value="0.6">a photo</option></select></div>
+        <div><label for="svgtok">Most detail</label><select id="svgtok"><option value="8000">8,000 tokens</option><option value="16000" selected>16,000 tokens</option><option value="30000">30,000 tokens</option></select></div>
+        <div style="flex:0 0 auto"><button id="svggo">Make SVG</button></div>
+      </div>
+      <div id="svgmeta">Turns the picture above (or the one you chose to edit) into an editable SVG with Unlimited-SVG. It unloads the image model first. Simple pictures take seconds, detailed ones several minutes.</div>
+    </div>
     <div class="wrap"><table>
       <thead><tr><th>Model</th><th>Size</th><th>Steps</th><th>Seconds</th><th>Card peak</th><th>Spilled</th><th>RAM peak</th><th>Load</th></tr></thead>
       <tbody id="runs"></tbody>
@@ -120,12 +138,23 @@ async function tick() {
       $('stepBar').style.width = (p.steps ? 100 * p.step / p.steps : 0) + '%';
       $('state').textContent = (s.what || p.state) + (p.state === 'drawing' && p.steps ? `: step ${p.step} of ${p.steps}` : p.state === 'reading the prompt' ? ': reading the prompt' : '') + ' …';
     } else if (s.last && s.last.file !== lastFile) {
-      lastFile = s.last.file;
+      lastFile = s.last.file; picture = s.last.file;
       $('clock').textContent = s.last.seconds.toFixed(1);
       $('stepBar').style.width = '100%';
-      $('stage').innerHTML = `<img src="/outputs/${s.last.file}" alt="result">`;
+      showPicture('png');
       $('state').textContent = `Done in ${s.last.seconds.toFixed(1)} s. Card peak ${gb(s.last.vram_peak_mb)} GB, RAM peak ${gb(s.last.ram_peak_mb)} GB.`;
-    } else if (!s.last) { $('state').textContent = s.loaded ? 'Ready.' : 'Ready. No model in memory yet.'; }
+    } else if (!s.last && !s.svg.last) { $('state').textContent = s.loaded ? 'Ready.' : 'Ready. No model in memory yet.'; }
+    const v = s.svg.last;
+    if (!s.running && v && v.file !== lastSvg) {
+      lastSvg = v.file; picture = v.picture; svgFile = v.file;
+      $('clock').textContent = Number(v.seconds).toFixed(1);
+      $('state').textContent = `SVG done in ${Number(v.seconds).toFixed(1)} s: ${v.tokens} tokens, ${v.kb} KB, card peak ${v.vram_peak_gb} GB.`;
+      $('svgmeta').innerHTML = `${v.tokens} tokens · ${v.kb} KB · ${Number(v.seconds).toFixed(0)} s${v.repaired ? ' · one XML slip repaired' : ''} · <a href="/outputs/${v.file}" download>Download the SVG</a> (also in the outputs folder)`;
+      showPicture('svg');
+    }
+    $('svgview').style.display = svgFile && svgFile.replace(/\.svg$/, '.png') === picture ? '' : 'none';
+    if (!s.svg.installed) { $('svggo').disabled = true; $('svgmeta').textContent = 'To turn pictures into SVGs, close this window, run setup-svg.bat once (about 2.5 GB of packages), then run.bat again.'; }
+    else $('svggo').disabled = s.running || (!picture && !refData);
     $('go').disabled = s.running; $('unload').disabled = s.running;
     $('error').textContent = s.error || '';
     $('runs').innerHTML = s.history.slice().reverse().map(h => `<tr><td>${h.title}${h.edit ? ' (edit)' : ''}</td><td>${h.width}x${h.height}</td><td>${h.steps}</td><td>${h.seconds.toFixed(1)}</td><td>${gb(h.vram_peak_mb)} GB</td><td>${h.shared_growth_mb === null ? 'n/a' : (h.shared_growth_mb / 1024).toFixed(2) + ' GB'}</td><td>${gb(h.ram_peak_mb)} GB</td><td>${h.load_s ? h.load_s.toFixed(0) + ' s' : '–'}</td></tr>`).join('');
@@ -146,6 +175,21 @@ $('go').onclick = async () => {
   if (refData) body.image = refData;
   $('go').disabled = true;
   const r = await fetch('/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) $('error').textContent = (await r.json()).error;
+};
+let picture = null, svgFile = null, lastSvg = null;   // the picture on the stage, its SVG
+function showPicture(kind) {
+  if (!picture) return;
+  const src = kind === 'svg' ? svgFile : picture;
+  $('stage').innerHTML = `<img src="/outputs/${src}" alt="result" class="${kind === 'svg' ? 'svg' : ''}">`;
+  document.querySelectorAll('#svgview button').forEach(b => b.classList.toggle('on', b.dataset.v === kind));
+}
+document.querySelectorAll('#svgview button').forEach(b => b.onclick = () => showPicture(b.dataset.v));
+$('svggo').onclick = async () => {
+  const body = { temperature: Number($('svgkind').value), max_tokens: Number($('svgtok').value) };
+  if (picture) body.file = picture; else if (refData) body.image = refData; else return;
+  $('svggo').disabled = true; $('error').textContent = '';
+  const r = await fetch('/api/svg', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!r.ok) $('error').textContent = (await r.json()).error;
 };
 $('unload').onclick = () => fetch('/api/unload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });

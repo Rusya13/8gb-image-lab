@@ -1,0 +1,37 @@
+# The Unlimited-SVG environment (.venv-svg), separate from .venv because the model's own code
+# needs transformers 4.46. pip freeze of the environment measured on 2026-12-02 (Python 3.12,
+# Windows). setup-svg.bat installs from this file; torch and torchvision come from
+# https://download.pytorch.org/whl/cu124 (passed as --extra-index-url).
+accelerate==1.16.0
+addict==2.4.0
+bitsandbytes==0.45.5
+certifi==2026.11.20
+charset-normalizer==3.5.3
+colorama==0.4.6
+easydict==1.14
+einops==0.8.2
+filelock==4.2.4
+fsspec==2026.9.0
+huggingface-hub==0.36.0
+idna==3.20
+Jinja2==3.1.6
+lxml==5.3.0
+MarkupSafe==3.0.3
+mpmath==1.3.0
+networkx==3.7
+numpy==2.5.4
+packaging==26.4
+pillow==13.0.0
+psutil==7.2.2
+PyYAML==6.0.4
+regex==2026.11.30
+requests==2.34.2
+safetensors==0.8.0
+sympy==1.13.1
+tokenizers==0.20.3
+torch==2.6.0+cu124
+torchvision==0.21.0+cu124
+tqdm==4.70.1
+transformers==4.46.3
+typing_extensions==4.16.0
+urllib3==2.8.0

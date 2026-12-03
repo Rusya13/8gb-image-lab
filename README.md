@@ -84,6 +84,39 @@ of converting. After that a model loads in seconds.
 
 To edit a picture, choose a file under "Picture to edit" and describe the change.
 
+## Turn a picture into an SVG (optional)
+
+"Make SVG" under the picture turns it into an editable SVG (shapes, paths and real text you
+can change or animate) with [Unlimited-SVG](https://huggingface.co/baidu/Unlimited-SVG)
+(MIT). It works on any picture: one the lab drew, or one you chose under "Picture to edit".
+It does not draw from a prompt.
+
+Set it up once:
+
+```
+.\setup-svg.bat
+```
+
+That makes a second private environment, `.venv-svg` (about 2.5 GB: the model's own code
+needs an older `transformers` than the image models), from `requirements-svg.lock`. The model
+itself (6.7 GB) downloads the first time you press Make SVG, and a 4-bit copy is made in
+`%USERPROFILE%\.cache\8gb-image-lab\unlimited-svg`.
+
+- **It takes the card on its own.** Make SVG unloads the image model first, and the next
+  picture stops the SVG model. Each switch costs a load (about 20 s for the SVG model).
+- **Pick what the picture is.** "A drawing, chart or logo" works best; "a photo" samples a
+  little (temperature 0.6) so the model does not repeat itself, and comes out as a flat
+  illustration of the photo.
+- **Time grows with detail.** Measured on the RTX 3070, about 24 tokens a second: a simple
+  button 11 s, a logo 36 s, a chart slide 2.5 min, a flat illustration 6 min, a game
+  screenshot as a photo 7 min. A busy map did not finish within 30,000 tokens.
+- **What fits:** the language model in 4-bit, the image encoder in BF16: about 2.7 GB on the
+  card, peaks about 4 GB. Small text and thin lines are often lost or misread.
+- The SVGs are saved next to the pictures in `outputs\`.
+- If you already run an Unlimited-SVG service on this PC with the same API (`GET /health`,
+  `POST /v1/svg`), set `EIGHTGB_SVG_SERVICE=127.0.0.1:<port>` before `run.bat`. The lab then
+  sends its pictures there instead of loading a second copy, which would not fit beside it.
+
 ## How it fits in 8 GB and 16 GB
 
 1. **4-bit weights.** The transformer (the part that draws) and the text encoder (the part
